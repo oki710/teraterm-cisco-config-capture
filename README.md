@@ -1,5 +1,7 @@
 # Tera Term Cisco 複数機器コンフィグ取得マクロ v0.3
 
+> 保守レビュー案（未リリース）。新規利用は高機能版 [cisco-teraterm-command-collector](https://github.com/oki710/cisco-teraterm-command-collector) の事前確認モードを推奨します。ログ命名など互換性が必要なときのみ旧版を検討し、Windows・実機検証前の本番利用は避けてください。
+
 Cisco IOS / IOS-XE を対象に、複数機器へ順番に接続して複数の `show` コマンドを取得する簡易版マクロです。
 
 ## 主な仕様
@@ -49,11 +51,11 @@ start-capture.cmd
 
 ## 認証フォールバック
 
-各ホストで次の順に1回ずつ試します。
+各ホストで利用可能なSSH方式を順に各1回試します。Telnetは登録済みであっても既定無効で、承認された管理網での利用を今回の実行で明示選択した場合に限ります。
 
 1. **TACACS SSH**
 2. **共通SSH**
-3. **共通Telnet**
+3. **共通Telnet**（明示選択時のみ）
 
 TACACS SSH はログイン直後に特権EXEC `#` へ到達することを前提とします。認証自体が成功しても `>` の場合は、その方式では取得せず共通SSHへフォールバックします。
 
@@ -111,7 +113,7 @@ TFTPサーバーはTera Term実行PCとは別機器でも問題ありません�
 
 ## 安全側の動作
 
-- 認証方式はTACACS SSH → 共通SSH → 共通Telnetの順で固定
+- 認証方式はTACACS SSH → 共通SSH → 共通Telnet（明示選択時のみ）の順
 - 特権EXEC `#` を確認できない方式では取得コマンドを送らない
 - コマンド実行後に `#` が戻らない場合、その機器の後続コマンドを送らない
 - 全認証方式失敗時は `<host>_NG.txt` を残して次ホストへ進む
@@ -140,3 +142,17 @@ TFTPサーバーはTera Term実行PCとは別機器でも問題ありません�
 - 利用中TFTPサーバーでの転送
 
 本番利用前に、検証機1台・`show version` 等の読み取り専用コマンドから確認してください。
+
+
+## 安全性改善レビュー案（2026-12-30）
+
+- 接続前に入力の全件を検査し、メモリに固定してから処理します。途中で入力ファイルを書き換えても今回実行するコマンドには反映しません。
+- ホストは1～80バイトのDNS名・IPv4相当表記（対応文字は英数字・ドット・アンダーバー・ハイフン）に限定。予約名、末尾ドット、同じ表記の大文字小文字違い、上限1000件超を拒否します。名前解決や別表記での同一機器検出は行いません。
+- コマンドは完全な show から始まる1行240バイト以内、最大256件。制御文字、?、出力を書き込むパイプ（redirect/append/tee、省略形を含む）を拒否します。機器側alias・権限・コマンド実装までは判定できません。
+- 資格情報を読み込んだらMACRO自身の環境変数を空文字で上書きし、その後に専用端末を起動します。ランチャーやメモリ中のコピーまで消去する保証ではありません。SSH引数付きconnectの直前にDDEリンク・未接続を再検査します。リンク切断の競合やWindows実際の環境継承は未検証です。
+- TFTPのCLI完了を受信済みとは扱わず、TFTP_CLI_DONE_UNVERIFIED とします。受信側のファイルと突合が必要です。
+- hosts.txt と commands.txt はこの公開リポジトリではサンプルとして既に追跡されています。実運用ファイルを編集したコピーはGit管理外の承認済みフォルダで使い、コミットしないでください。収集ログには機器の機密情報が含まれることがあります。
+- この簡易版には高機能版のような全ホスト通算認証失敗上限、保存計画、厳格なエコー／学習済みプロンプト、受信状態・結果の構造化照合は揃っていません。今回の改修で同等になるわけではありません。認証ロック・通信品質の確認ができる高機能版への移行を推奨。
+- 静的検査と限定モデルの結果は tests/test_capture_safety.py を参照。実際のWindows／Tera Term／Cisco／TFTPは未検証。
+
+参照：[TTLの式](https://teratermproject.github.io/manual/5/en/macro/syntax/expressions.html)、[setenv](https://teratermproject.github.io/manual/5/en/macro/command/setenv.html)、[connect](https://teratermproject.github.io/manual/5/en/macro/command/connect.html)、[listbox](https://teratermproject.github.io/manual/5/en/macro/command/listbox.html)、[TTSSHのパスワード引数](https://teratermproject.github.io/manual/5/en/commandline/ttssh.html)。
