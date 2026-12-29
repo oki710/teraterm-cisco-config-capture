@@ -26,8 +26,23 @@ LOGIN_TIMEOUT        = 20
 COMMAND_TIMEOUT      = 180
 RECONNECT_WAIT_SEC   = 2
 
-PROMPT_PRIV_RE = '.*#[ ]*$'
-PROMPT_USER_RE = '.*>[ ]*$'
+PROMPT_PRIV_RE = '^[A-Za-z0-9][A-Za-z0-9_.:/~-]{0,95}#[ \t]*$'
+PROMPT_USER_RE = '^[A-Za-z0-9][A-Za-z0-9_.:/~-]{0,95}>[ \t]*$'
+HOST_RE = '\A[A-Za-z0-9][A-Za-z0-9._-]{0,79}\z'
+COMMAND_RE = '(?i)\Ashow +[^\x00-\x1F\x7F]+\z'
+WRITE_PIPE_RE = '(?i)\|[ \t]*(?:r(?:e(?:d(?:i(?:r(?:e(?:c(?:t)?)?)?)?)?)?)?|a(?:p(?:p(?:e(?:n(?:d)?)?)?)?)?|t(?:e(?:e)?)?)(?:[ \t]|$)'
+strdim hosts 1000
+strdim commands 256
+strdim telnet_choices 2
+host_count = 0
+command_count = 0
+max_hosts = 1000
+max_commands = 256
+longest_host = 0
+longest_command = 0
+telnet_allowed = 0
+run_abort = 0
+
 USERNAME_RE = '(?i).*(?:username|login|user name)[ ]*:[ ]*$'
 PASSWORD_RE = '(?i).*password[ ]*:[ ]*$'
 LOGIN_ERROR_RE = '(?i).*(?:authentication failed|login invalid|login incorrect|access denied|bad passwords|authentication failure).*'
@@ -56,6 +71,18 @@ if result = 0 then
     end
 endif
 
+; Validate and snapshot all input before any connection. Never reread commands mid-run.
+input_path = hosts_file
+input_kind = 0
+call read_input
+if parse_ok = 0 goto bad_input
+input_path = commands_file
+input_kind = 1
+call read_input
+if parse_ok = 0 goto bad_input
+if host_count = 0 goto bad_input
+if command_count = 0 goto bad_input
+
 ; ---- Credentials: encrypted at rest by PowerShell/DPAPI, plaintext only in process memory.
 getenv 'TT_TACACS_USER' tacacs_user
 getenv 'TT_TACACS_PASS' tacacs_pass
@@ -65,47 +92,137 @@ getenv 'TT_COMMON_SSH_ENABLE' common_ssh_enable
 getenv 'TT_COMMON_TELNET_USER' common_telnet_user
 getenv 'TT_COMMON_TELNET_PASS' common_telnet_pass
 getenv 'TT_COMMON_TELNET_ENABLE' common_telnet_enable
+setenv 'TT_TACACS_USER' ''
+setenv 'TT_TACACS_PASS' ''
+setenv 'TT_COMMON_SSH_USER' ''
+setenv 'TT_COMMON_SSH_PASS' ''
+setenv 'TT_COMMON_SSH_ENABLE' ''
+setenv 'TT_COMMON_TELNET_USER' ''
+setenv 'TT_COMMON_TELNET_PASS' ''
+setenv 'TT_COMMON_TELNET_ENABLE' ''
 
+strlen common_telnet_user
+if result > 0 then
+    telnet_choices[0] = 'SSHのみ（既定・Telnet無効）'
+    telnet_choices[1] = '許可済み管理網でのみTelnetを最終手段として使用'
+    listbox 'Telnetは資格情報も本文も平文です。今回の利用を明示選択してください。' 'Capture mode' telnet_choices 0
+    if result < 0 goto cleanup_secrets
+    if result = 1 then
+        telnet_allowed = 1
+    else
+        common_telnet_user = ''
+        common_telnet_pass = ''
+        common_telnet_enable = ''
+    endif
+endif
+
+check_value = tacacs_user
+check_limit = 64
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
+check_value = tacacs_pass
+check_limit = 128
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
+check_value = common_ssh_user
+check_limit = 64
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
+check_value = common_ssh_pass
+check_limit = 128
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
+check_value = common_ssh_enable
+check_limit = 128
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
+check_value = common_telnet_user
+check_limit = 64
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
+check_value = common_telnet_pass
+check_limit = 128
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
+check_value = common_telnet_enable
+check_limit = 128
+call check_credential
+if credential_ok = 0 then
+    messagebox '認証情報の長さ・制御文字を確認してください。' 'Credential error'
+    goto cleanup_secrets
+endif
 ; Reject incomplete method definitions before any connection.
-if tacacs_user = '' then
-    if tacacs_pass <> '' then
+strlen tacacs_user
+if result = 0 then
+    strlen tacacs_pass
+    if result <> 0 then
         messagebox 'TACACS SSH のユーザー名がありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
 else
-    if tacacs_pass = '' then
+    strlen tacacs_pass
+    if result = 0 then
         messagebox 'TACACS SSH のパスワードがありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
 endif
 
-if common_ssh_user = '' then
-    if common_ssh_pass <> '' then
+strlen common_ssh_user
+if result = 0 then
+    strlen common_ssh_pass
+    if result <> 0 then
         messagebox 'Common SSH のユーザー名がありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
 else
-    if common_ssh_pass = '' then
+    strlen common_ssh_pass
+    if result = 0 then
         messagebox 'Common SSH のパスワードがありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
-    if common_ssh_enable = '' then
+    strlen common_ssh_enable
+    if result = 0 then
         messagebox 'Common SSH の enable パスワードがありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
 endif
 
-if common_telnet_user = '' then
-    if common_telnet_pass <> '' then
+strlen common_telnet_user
+if result = 0 then
+    strlen common_telnet_pass
+    if result <> 0 then
         messagebox 'Common Telnet のユーザー名がありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
 else
-    if common_telnet_pass = '' then
+    strlen common_telnet_pass
+    if result = 0 then
         messagebox 'Common Telnet のパスワードがありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
-    if common_telnet_enable = '' then
+    strlen common_telnet_enable
+    if result = 0 then
         messagebox 'Common Telnet の enable パスワードがありません。setup-credentials.ps1 を再実行してください。' 'Credential error'
         goto cleanup_secrets
     endif
@@ -163,6 +280,20 @@ endif
 if capture_mode = 1 then
     inputbox 'TFTPサーバーのIPアドレスまたは名前' 'TFTP Server'
     tftp_server = inputstr
+    strtrim tftp_server ' '#9
+    strmatch tftp_server HOST_RE
+    if result = 0 then
+        fileclose summary_fh
+        messagebox 'TFTPサーバー名の形式が不正です。' 'Error'
+        goto cleanup_secrets
+    endif
+    strlen tftp_server
+    estimated_length = result + longest_host + longest_command + 80
+    if estimated_length > 400 then
+        fileclose summary_fh
+        messagebox 'TFTP転送コマンドが長くなるため接続前に停止しました。' 'Error'
+        goto cleanup_secrets
+    endif
 endif
 
 ; Link to a dedicated Tera Term instance before credentials are used.
@@ -183,35 +314,18 @@ if result <> 1 then
     goto cleanup_secrets
 endif
 
-fileopen hosts_fh hosts_file 0 1
-if hosts_fh = -1 then
-    fileclose summary_fh
-    messagebox 'hosts.txt を開けませんでした。' 'Error'
-    goto cleanup_secrets
-endif
-
-while 1
-    filereadln hosts_fh host
-    if result = 1 then
+for host_index 0 host_count-1
+    host = hosts[host_index]
+    call process_host
+    if run_abort <> 0 then
         break
     endif
-
-    strtrim host ' '#9
-    strlen host
-    if result > 0 then
-        strcopy host 1 1 first_char
-        if first_char = '#' then
-            ; skip
-        elseif first_char = ';' then
-            ; skip
-        else
-            call process_host
-        endif
-    endif
-endwhile
-
-fileclose hosts_fh
+next
 fileclose summary_fh
+if run_abort <> 0 then
+    messagebox '接続状態が不明のため全体を中止しました。今回の専用Tera Termを確認してください。' 'Error'
+    goto cleanup_secrets
+endif
 
 messagebox '取得処理が完了しました。logs フォルダと capture_summary.txt を確認してください。' 'Completed'
 goto cleanup_secrets
@@ -236,7 +350,8 @@ for auth_index 0 2
     privilege_status = 'NOT_CHECKED'
 
     if auth_index = 0 then
-        if tacacs_user = '' then
+        strlen tacacs_user
+        if result = 0 then
             continue
         endif
         auth_method = 'TACACS_SSH'
@@ -244,7 +359,8 @@ for auth_index 0 2
         active_pass = tacacs_pass
         call try_ssh
     elseif auth_index = 1 then
-        if common_ssh_user = '' then
+        strlen common_ssh_user
+        if result = 0 then
             continue
         endif
         auth_method = 'COMMON_SSH'
@@ -252,11 +368,18 @@ for auth_index 0 2
         active_pass = common_ssh_pass
         call try_ssh
     else
-        if common_telnet_user = '' then
+        strlen common_telnet_user
+        if result = 0 then
             continue
         endif
         auth_method = 'COMMON_TELNET'
+        if telnet_allowed = 0 then
+            continue
+        endif
         call try_telnet
+    endif
+    if run_abort <> 0 then
+        return
     endif
 
     sprintf2 summary_line '%s,%s,%s,%s,%s' run_name host auth_method auth_status 'AUTH'
@@ -333,53 +456,22 @@ sprintf2 log_line '===== RUN : %s =====' run_name
 logwrite log_line
 logwrite #13#10
 
-fileopen commands_fh commands_file 0 1
-if commands_fh = -1 then
-    logwrite 'ERROR: commands.txt open failed'
+for command_index 0 command_count-1
+    command = commands[command_index]
+    cmd_index = command_index + 1
     logwrite #13#10
-    logclose
-    sprintf2 summary_line '%s,%s,%s,%s,%s' run_name host 'COMMANDS' 'FAIL' 'commands.txt open failed'
-    filewriteln summary_fh summary_line
-    disconnect 0
-    pause RECONNECT_WAIT_SEC
-    return
-endif
-
-while 1
-    filereadln commands_fh command
-    if result = 1 then
+    sprintf2 log_line '===== CMD %02d: %s =====' cmd_index command
+    logwrite log_line
+    logwrite #13#10
+    if capture_mode = 0 then
+        call run_terminal_command
+    else
+        call run_tftp_command
+    endif
+    if host_abort = 1 then
         break
     endif
-
-    strtrim command ' '#9
-    strlen command
-    if result > 0 then
-        strcopy command 1 1 first_char
-        if first_char = '#' then
-            ; skip
-        elseif first_char = ';' then
-            ; skip
-        else
-            cmd_index = cmd_index + 1
-            logwrite #13#10
-            sprintf2 log_line '===== CMD %02d: %s =====' cmd_index command
-            logwrite log_line
-            logwrite #13#10
-
-            if capture_mode = 0 then
-                call run_terminal_command
-            else
-                call run_tftp_command
-            endif
-
-            if host_abort = 1 then
-                break
-            endif
-        endif
-    endif
-endwhile
-
-fileclose commands_fh
+next
 logwrite #13#10
 logwrite '===== END ====='
 logwrite #13#10
@@ -397,11 +489,35 @@ return
 ; try_ssh
 ; ============================================================================
 :try_ssh
-ssh_user_arg = active_user
-ssh_pass_arg = active_pass
-strreplace ssh_user_arg 1 '"' '""'
-strreplace ssh_pass_arg 1 '"' '""'
-
+testlink
+if result <> 1 then
+    run_abort = 1
+    return
+endif
+quote_source = active_user
+call quote_argument
+ssh_user_arg = quote_result
+quote_source = active_pass
+call quote_argument
+ssh_pass_arg = quote_result
+quote_result = ''
+strlen ssh_user_arg
+connection_length = result
+strlen ssh_pass_arg
+connection_length = connection_length + result + 180
+if connection_length > 500 then
+    auth_status = 'SSH_ARGUMENT_TOO_LONG'
+    active_user = ''
+    active_pass = ''
+    ssh_user_arg = ''
+    ssh_pass_arg = ''
+    return
+endif
+testlink
+if result <> 1 then
+    run_abort = 1
+    return
+endif
 sprintf2 conn_cmd '%s /ssh /2 /auth=password /user="%s" /passwd="%s" /timeout=%d /NOLOG' host ssh_user_arg ssh_pass_arg LOGIN_TIMEOUT
 connect conn_cmd
 conn_cmd = ''
@@ -410,6 +526,7 @@ ssh_pass_arg = ''
 active_user = ''
 active_pass = ''
 
+testlink
 if result <> 2 then
     auth_status = 'SSH_NOT_CONNECTED'
     return
@@ -439,10 +556,16 @@ return
 ; try_telnet - username/password Telnet login
 ; ============================================================================
 :try_telnet
+testlink
+if result <> 1 then
+    run_abort = 1
+    return
+endif
 sprintf2 conn_cmd '%s:23 /nossh /T=1 /timeout=%d /NOLOG' host LOGIN_TIMEOUT
 connect conn_cmd
 conn_cmd = ''
 
+testlink
 if result <> 2 then
     auth_status = 'TELNET_NOT_CONNECTED'
     return
@@ -642,11 +765,165 @@ if result = 0 then
     logwrite 'ERROR: redirect command prompt timeout. Host processing aborted.'
     logwrite #13#10
 else
-    sprintf2 summary_line '%s,%s,CMD%02d,%s,%s' run_name host cmd_index 'TFTP_SENT' tftp_filename
+    sprintf2 summary_line '%s,%s,CMD%02d,%s,%s' run_name host cmd_index 'TFTP_CLI_DONE_UNVERIFIED' tftp_filename
     filewriteln summary_fh summary_line
 endif
 return
 
+
+:bad_input
+messagebox '入力に不正・重複・空の一覧があります。ホスト・show一覧を確認してください。機器への接続は行っていません。' 'Error'
+goto cleanup_secrets
+
+:read_input
+parse_ok = 1
+fileopen input_fd input_path 0 1
+if input_fd = -1 then
+    parse_ok = 0
+    fatal_note = '入力ファイルを開けません。'
+    return
+endif
+line_number = 0
+while 1
+    raw_line = ''
+    filereadln input_fd raw_line
+    at_eof = result
+    line_number = line_number + 1
+    strlen raw_line
+    if result >= 511 then
+        parse_ok = 0
+        break
+    endif
+    if line_number = 1 then
+        strcopy raw_line 1 3 bom_probe
+        strcompare bom_probe #239#187#191
+        if result = 0 then
+            strremove raw_line 1 3
+        endif
+    endif
+    strtrim raw_line ' '#9
+    strlen raw_line
+    if result > 0 then
+        strmatch raw_line '\A[#;]'
+        if result = 0 then
+            if input_kind = 0 then
+                strmatch raw_line HOST_RE
+                if result = 0 then
+                    parse_ok = 0
+                    break
+                endif
+                strmatch raw_line '(?i)\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|\z)|\.\z'
+                if result > 0 then
+                    parse_ok = 0
+                    break
+                endif
+                strlen raw_line
+                if result > longest_host then
+                    longest_host = result
+                endif
+                if host_count >= max_hosts then
+                    parse_ok = 0
+                    break
+                endif
+                ; Case-insensitive duplicate hostnames are rejected before authentication.
+                tolower normalized_host raw_line
+                if host_count > 0 then
+                    for duplicate_index 0 host_count-1
+                        tolower old_host hosts[duplicate_index]
+                        strcompare normalized_host old_host
+                        if result = 0 then
+                            parse_ok = 0
+                            break
+                        endif
+                    next
+                endif
+                if parse_ok = 0 then
+                    break
+                endif
+                hosts[host_count] = raw_line
+                host_count = host_count + 1
+            else
+                strlen raw_line
+                if result > 240 then
+                    parse_ok = 0
+                    break
+                endif
+                strmatch raw_line COMMAND_RE
+                if result = 0 then
+                    parse_ok = 0
+                    break
+                endif
+                strmatch raw_line WRITE_PIPE_RE
+                if result > 0 then
+                    parse_ok = 0
+                    break
+                endif
+                strscan raw_line '?'
+                if result > 0 then
+                    parse_ok = 0
+                    break
+                endif
+                if command_count >= max_commands then
+                    parse_ok = 0
+                    break
+                endif
+                commands[command_count] = raw_line
+                strlen raw_line
+                if result > longest_command then
+                    longest_command = result
+                endif
+                command_count = command_count + 1
+            endif
+        endif
+    endif
+    if at_eof <> 0 then
+        break
+    endif
+endwhile
+fileclose input_fd
+input_fd = -1
+if parse_ok = 0 then
+    if input_kind = 0 then
+        sprintf2 fatal_note 'ホスト一覧の%d行目が不正、重複、長すぎる、または1000件を超えています。IPv4/DNS名を1行1件で指定してください。' line_number
+    else
+        sprintf2 fatal_note 'コマンド一覧の%d行目が不正です。240バイト以内のshowコマンド、最大256件。?、制御文字、redirect/append/tee（省略形含む）は入力できません。' line_number
+    endif
+endif
+return
+
+:check_credential
+credential_ok = 1
+strlen check_value
+if result > check_limit then
+    credential_ok = 0
+endif
+strmatch check_value '[\x00-\x1F\x7F]'
+if result > 0 then
+    credential_ok = 0
+endif
+check_value = ''
+matchstr = ''
+return
+
+; The command-line quoting documented by TTSSH doubles embedded double quotes.
+:quote_argument
+quote_result = ''
+strlen quote_source
+quote_length = result
+if quote_length = 0 then
+    return
+endif
+for quote_index 1 quote_length
+    strcopy quote_source quote_index 1 quote_char
+    strcompare quote_char '"'
+    if result = 0 then
+        strconcat quote_result '"'
+    endif
+    strconcat quote_result quote_char
+next
+quote_source = ''
+quote_char = ''
+return
 
 :cleanup_secrets
 tacacs_user = ''
@@ -663,4 +940,8 @@ active_enable_pass = ''
 ssh_user_arg = ''
 ssh_pass_arg = ''
 conn_cmd = ''
+check_value = ''
+quote_source = ''
+quote_result = ''
+quote_char = ''
 end

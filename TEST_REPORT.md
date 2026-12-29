@@ -29,3 +29,8 @@ GitHub Actions の Windows runner で一時検証を実施し、run `40444137358
 - 強制終了時のプロセスメモリ残留
 
 本番利用前に、検証機1台と読み取り専用コマンド（例：`show version`）で受入確認してください。
+
+
+## 2026-12-30 隔離レビュー（未リリース）
+
+collector側のソース限定モデルを利用し、入力・静的配線20件合格、TTL静的検査947行・指摘0件。Windows/Tera Termネイティブ・DDE・実機・DPAPI・TFTPは未実施。旧ソースの整数式に文字列を使う箇所を修正。再現：python3 ../collector/tests/check_ttl.py capture.ttl、PYTHONDONTWRITEBYTECODE=1 python3 tests/test_capture_safety.py capture.ttl --collector-tests ../collector/tests。
